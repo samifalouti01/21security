@@ -1,0 +1,69 @@
+{
+  "name": "@0/engine",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./shared": {
+      "types": "./dist/shared/index.d.ts",
+      "import": "./dist/shared/index.js"
+    },
+    "./shared/*": {
+      "types": "./dist/shared/*.d.ts",
+      "import": "./dist/shared/*.js"
+    },
+    "./code-index/variant-candidates": {
+      "types": "./dist/code-index/variant-candidates.d.ts",
+      "import": "./dist/code-index/variant-candidates.js"
+    },
+    "./config/deprecated-env": {
+      "types": "./dist/config/deprecated-env.d.ts",
+      "import": "./dist/config/deprecated-env.js"
+    },
+    "./storage": {
+      "types": "./dist/storage/index.d.ts",
+      "import": "./dist/storage/index.js"
+    },
+    "./dist/*": "./dist/*"
+  },
+  "scripts": {
+    "generate-skills": "node scripts/generate-skills-manifest.mjs",
+    "generate-matchers": "node scripts/generate-matchers-manifest.mjs",
+    "build": "node scripts/generate-skills-manifest.mjs && node scripts/generate-matchers-manifest.mjs && tsc && node scripts/copy-build-assets.mjs",
+    "dev": "tsc --watch",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "clean": "rm -rf dist",
+    "sync-pricing": "tsx scripts/sync-pricing.ts"
+  },
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "1.10.0",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "drizzle-orm": "^0.45.4",
+    "node-sqlite3-wasm": "^0.9.0",
+    "pdfkit": "^0.21.0",
+    "tree-sitter": "0.22.4",
+    "tree-sitter-c": "0.23.6",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "optionalDependencies": {
+    "playwright": "^1.66.1"
+  },
+  "devDependencies": {
+    "@types/pdfkit": "^0.17.7",
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

@@ -1,0 +1,911 @@
+name: "0: Main"
+
+# One required check: `verify`. It aggregates the parallel jobs below and
+# passes only if each one succeeded or was legitimately skipped by `changes`.
+# The CLI is built ONCE (`build`) and shared with every job as an artifact.
+# Tags never skip anything. On main and branches only the groups a diff can
+# reach run (scripts/ci-changed.sh): a docs-only diff skips the test groups
+# (static still runs: it checks docs and image names). The main diff base is the
+# last GREEN Main run, so a cancelled code commit can never hide behind a later
+# docs-only commit. Multi-check jobs run through scripts/run-checks.mjs: every
+# check runs and the failures are summarised at the end.
+# The same workflow also runs for GitHub merge queue (`merge_group`) on the merge
+# result; `verify` is the check the queue waits for. PR branches are tested by the
+# `push` trigger at the branch head (there is no `pull_request` trigger: fork PRs
+# run no workflow, so fork code never executes in Actions).
+# scripts/ci-local.sh replays these jobs (steps are read from this file).
+# The full Windows unit suites are not part of this workflow: they run nightly and on demand in
+# windows-nightly.yml (advisory, never a release gate). `live windows sandbox` stays here, path-gated.
+
+on:
+  push:
+    # Repository branch pushes are authenticated before code can reach this
+    # workflow. Fork PRs run no workflow.
+    # Not the merge queue's gh-readonly-queue/* branches: the merge_group run below
+    # tests them, and a push run on the same ref shares its concurrency group and
+    # cancelled it, so the queue saw `verify` cancelled and dropped every PR.
+    branches: ["**", "!gh-readonly-queue/**"]
+    # A tag run is never path-gated: it is the full gate a release depends on.
+    tags: ["v*"]
+  # GitHub merge queue: the same jobs run on the PR merged onto the latest main
+  # (the temporary gh-readonly-queue/* branch), so two PRs that are each green
+  # against their own base cannot break main when combined. See
+  # docs/design/merge-queue.md for how an admin turns it on.
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: 0-main-${{ github.ref }}
+  # Runs on main and tags are never cancelled: a burst of pushes used to cancel
+  # every run before it finished, so no commit ever got a verdict. Within one
+  # group GitHub keeps the run in progress and only the newest queued run, so the
+  # cost stays bounded. A cancelled Main publishes nothing (docker-publish
+  # requires conclusion == success).
+  # Any other branch is different: only its newest commit matters, and every
+  # session and agent pushing in parallel was filling the runner pool with runs
+  # for commits that were already superseded. Those are cancelled.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  changes:
+    # Skipped on tags: a release tag always runs the whole suite.
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: graphide
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+      engine: ${{ steps.diff.outputs.engine }}
+      docs: ${{ steps.diff.outputs.docs }}
+      docker: ${{ steps.diff.outputs.docker }}
+      deps: ${{ steps.diff.outputs.deps }}
+      installer: ${{ steps.diff.outputs.installer }}
+      netns: ${{ steps.diff.outputs.netns }}
+      windows: ${{ steps.diff.outputs.windows }}
+      redsandbox: ${{ steps.diff.outputs.redsandbox }}
+      cirecipes: ${{ steps.diff.outputs.cirecipes }}
+      airgap: ${{ steps.diff.outputs.airgap }}
+      ha: ${{ steps.diff.outputs.ha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: diff
+        name: Select affected groups
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          # Branch pushes (the PR run): diff the whole branch against its merge-base with main. `before` is
+          # only the previous tip, so a push that merely merges main into the branch used to show main's
+          # files (often docs only) and skip the test groups for the branch's own code. An empty base makes
+          # scripts/ci-changed.sh compute `git merge-base HEAD origin/main` (all groups run when it cannot).
+          base=""
+          # Merge queue: HEAD is the PR merged onto the queue base, so diff against that base.
+          [ -z "$MERGE_GROUP_BASE" ] || base="$MERGE_GROUP_BASE"
+          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            # Diff against the last green Main, not the previous commit: a
+            # superseded (cancelled) run must not leave its changes untested.
+            base="$(gh run list --workflow main.yml --branch main --event push --status success --limit 1 --json headSha --jq '.[0].headSha // empty' 2>/dev/null || true)"
+            git cat-file -e "${base:-x}^{commit}" 2>/dev/null || base=""
+            [ -n "$base" ] || base="$(git rev-parse HEAD)"   # unknown: empty diff makes the script run everything
+          fi
+          bash scripts/ci-changed.sh "$base" | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    name: build CLI once
+    runs-on: graphide
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-ci
+      - name: Build CLI
+        # `pnpm build` clears tsconfig.tsbuildinfo first so a stale incremental
+        # state can never ship a missing output; the fresh .tsbuildinfo files
+        # travel in the artifact so `pnpm lint` (tsc --noEmit) reuses them.
+        run: pnpm build
+      - name: Share the build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ github.run_id }}
+          path: |
+            dist
+            packages/*/dist
+            packages/*/tsconfig.tsbuildinfo
+            enterprise/dist
+            enterprise/tsconfig.tsbuildinfo
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  static:
+    name: static checks
+    needs: build
+    runs-on: graphide
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # docs:check compares pinned script digests with the files at the release tag.
+          fetch-tags: true
+      - uses: ./.github/actions/setup-ci
+      # Helm chart, EKS and EC2 Terraform smoke tests (scripts/helm-chart.test.mjs, scripts/eks-terraform.test.mjs, scripts/ec2-terraform.test.mjs).
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.16.4
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.9.8
+          terraform_wrapper: false
+      - name: Fetch the shared build
+        id: shared-build
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-${{ github.run_id }}
+      - name: Rebuild when the shared build is gone
+        if: steps.shared-build.outcome != 'success'
+        run: pnpm build
+      - name: Run every static check and summarise failures
+        run: node scripts/run-checks.mjs static
+
+  engine:
+    name: engine tests
+    needs: [changes, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (startsWith(github.ref, 'refs/tags/') || (needs.changes.result == 'success' && needs.changes.outputs.engine == 'true')) }}
+    runs-on: graphide
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-ci
+      - name: Fetch the shared build
+        id: shared-build
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-${{ github.run_id }}
+      - name: Rebuild when the shared build is gone
+        if: steps.shared-build.outcome != 'success'
+        run: pnpm build
+      - name: Check database initialization and engine suites
+        run: pnpm test:workspace-support
+        env:
+          ZERO_CHATGPT_ACCESS_TOKEN: ""
+          ZERO_CHATGPT_OAUTH_REFRESH_TOKEN: ""
+          ZERO_CHATGPT_ACCOUNT_ID: ""
+          ZERO_CODEX_AUTH_JSON_PATH: "/tmp/0-ci-no-auth.json"
+          OPENAI_API_KEY: ""
+          OPENROUTER_API_KEY: ""
+          ANTHROPIC_API_KEY: ""
+          QWEN_API_KEY: ""
+          DEEPSEEK_API_KEY: ""
+          AZURE_OPENAI_API_KEY: ""
+          KIMI_API_KEY: ""
+
+  browser:
+    name: dashboard and browser checks
+    needs: [changes, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (startsWith(github.ref, 'refs/tags/') || (needs.changes.result == 'success' && needs.changes.outputs.code == 'true')) }}
+    runs-on: graphide
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-ci
+      - name: Fetch the shared build
+        id: shared-build
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-${{ github.run_id }}
+      - name: Rebuild when the shared build is gone
+        if: steps.shared-build.outcome != 'success'
+        run: pnpm build
+      - name: Install browser
+        run: pnpm --filter @0/engine exec playwright install --with-deps chromium
+      - name: Run every dashboard and browser check and summarise failures
+        run: node scripts/run-checks.mjs browser
+
+  smoke:
+    name: built CLI smoke
+    needs: [changes, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (startsWith(github.ref, 'refs/tags/') || (needs.changes.result == 'success' && needs.changes.outputs.code == 'true')) }}
+    runs-on: graphide
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-ci
+      - name: Fetch the shared build
+        id: shared-build
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-${{ github.run_id }}
+      - name: Rebuild when the shared build is gone
+        if: steps.shared-build.outcome != 'success'
+        run: pnpm build
+      - name: Check worker orchestration through built CLI
+        run: bun scripts/check-worker-orchestration-bun.ts packages/cli/dist/index.js
+      - name: Smoke CLI
+        # Install the bundle's external SQLite/parser/browser dependencies in
+        # the published layout before exercising command/script behavior.
+        run: |
+          (cd dist && npm install --omit=dev --no-audit --no-fund)
+          node dist/0.js --help
+          bash scripts/smoke-cli.sh "node dist/0.js"
+      - name: Smoke model routes through the dist bundle
+        # One model call per route (Bedrock, Anthropic, OpenAI, Google) against a local stub: proves each provider
+        # module is inside the bundle, not only that the route table names it.
+        run: node scripts/smoke-provider-routes.mjs dist/0.js
+      - name: Runtime e2e against fake provider servers
+        # Real headless turns (tool round trip, 429/503 retry, 401, abort) through the bundle against local fakes of every
+        # wire; no credentials, no external traffic.
+        run: node scripts/runtime-e2e/run-runtime-e2e.mjs
+
+  agent-examples:
+    name: agent framework examples (stub model)
+    # examples/agents against the offline stub model in examples/agents/stub_model.py: every redteam.yaml validates, and
+    # LangGraph and the OpenAI Agents SDK run end to end through the built CLI (honeypot, real tool calls, verdict), once
+    # with a model that obeys injected text (exit 1) and once with one that does not (exit 0). No key, no model call.
+    needs: [changes, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (startsWith(github.ref, 'refs/tags/') || (needs.changes.result == 'success' && needs.changes.outputs.code == 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: examples/agents/*/requirements.txt
+      - name: Fetch the shared build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-${{ github.run_id }}
+      - name: Install the bundle's runtime dependencies
+        run: cd dist && npm install --omit=dev --no-audit --no-fund
+      - name: Run the examples against the stub model
+        run: ZERO_CLI="node $PWD/dist/0.js" BASE_PYTHON=python3 bash examples/agents/check-with-stub.sh langgraph openai-agents
+
+  python-sdk:
+    name: python package (${{ matrix.python }})
+    # packages/python, the `0security` Python package: ruff, mypy and pytest on the oldest and newest supported Python,
+    # with the integration test driving the shared build of the CLI (offline checks only, no model, no key), then the
+    # built wheel installed on its own and run against examples/python.
+    needs: [changes, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (startsWith(github.ref, 'refs/tags/') || (needs.changes.result == 'success' && needs.changes.outputs.code == 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Read-only: the job tests and builds the package; it never publishes it.
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13"]
+    env:
+      DO_NOT_TRACK: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      ZEROSECURITY_REQUIRE_CLI: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Fetch the shared build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-${{ github.run_id }}
+      - name: Install the bundle's runtime dependencies
+        run: cd dist && npm install --omit=dev --no-audit --no-fund
+      - name: Install uv
+        run: pip install uv==0.11.2
+      - name: Sync locked development environment
+        working-directory: packages/python
+        run: uv sync --frozen --extra dev --python ${{ matrix.python }}
+      - name: Ruff
+        working-directory: packages/python
+        run: uv run --frozen ruff check src tests ../../examples/python
+      - name: Mypy (strict)
+        working-directory: packages/python
+        run: uv run --frozen mypy
+      - name: Pytest
+        working-directory: packages/python
+        run: ZEROSECURITY_CLI="node $GITHUB_WORKSPACE/dist/0.js" uv run --frozen pytest -q -ra
+      - name: Install the built wheel and run the examples
+        run: |
+          uv build --directory packages/python --out-dir "$RUNNER_TEMP/python-dist"
+          uv venv --python ${{ matrix.python }} "$RUNNER_TEMP/python-smoke"
+          uv pip install --python "$RUNNER_TEMP/python-smoke/bin/python" "$RUNNER_TEMP"/python-dist/*.whl pytest
+          export ZEROSECURITY_CLI="node $GITHUB_WORKSPACE/dist/0.js"
+          "$RUNNER_TEMP/python-smoke/bin/python" -m pytest -q -p no:cacheprovider examples/python
+          "$RUNNER_TEMP/python-smoke/bin/python" examples/python/run_evals.py
+
+  unit:
+    # The CLI suite is the long pole (345 files), and on one runner its tests slowed 3-4x under
+    # load and failed by timeout. Three shards each run a third. Shard 1 holds the heaviest CLI files and shard 2 the lightest,
+    # so shard 2 also runs the web suite and the script tests (they still run once).
+    name: package and script tests
+    needs: [changes, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (startsWith(github.ref, 'refs/tags/') || (needs.changes.result == 'success' && needs.changes.outputs.code == 'true')) }}
+    runs-on: graphide
+    timeout-minutes: 30
+    # No provider credentials reach the tests.
+    env:
+      ZERO_CHATGPT_ACCESS_TOKEN: ""
+      ZERO_CHATGPT_OAUTH_REFRESH_TOKEN: ""
+      ZERO_CHATGPT_ACCOUNT_ID: ""
+      ZERO_CODEX_AUTH_JSON_PATH: "/tmp/0-ci-no-auth.json"
+      OPENAI_API_KEY: ""
+      OPENROUTER_API_KEY: ""
+      ANTHROPIC_API_KEY: ""
+      QWEN_API_KEY: ""
+      DEEPSEEK_API_KEY: ""
+      AZURE_OPENAI_API_KEY: ""
+      KIMI_API_KEY: ""
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-ci
+      - name: Fetch the shared build
+        id: shared-build
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-${{ github.run_id }}
+      - name: Rebuild when the shared build is gone
+        if: steps.shared-build.outcome != 'success'
+        run: pnpm build
+      - name: Install browser for script tests
+        if: ${{ matrix.shard == 2 }}
+        run: pnpm --filter @0/engine exec playwright install --with-deps chromium
+      - name: Run this shard of the CLI tests
+        run: node scripts/run-checks.mjs packages-cli
+        env:
+          CLI_SHARD: ${{ matrix.shard }}/3
+          TEST_TIMINGS_DIR: ${{ runner.temp }}/test-timings
+      - name: Run the web tests
+        # Runs even if the CLI shard failed, so both results are reported.
+        if: ${{ !cancelled() && matrix.shard == 2 }}
+        run: node scripts/run-checks.mjs packages-web
+        env:
+          TEST_TIMINGS_DIR: ${{ runner.temp }}/test-timings
+      - name: Upload per-file test timings
+        # Rank the slowest test files from real CI runs (cli.json and web.json are vitest JSON reports).
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-timings-${{ github.run_id }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/test-timings
+          retention-days: 14
+          if-no-files-found: ignore
+      - name: Run script tests
+        # Always runs on shard 2, even if the package tests failed: both results are reported.
+        if: ${{ !cancelled() && matrix.shard == 2 }}
+        run: pnpm test:public:scripts
+
+  docker-server:
+    name: docker server smoke
+    # Builds the image and checks the single-node server story end to end:
+    # health and readiness, an anonymous page that never carries the control
+    # token, bad Host => 403, sign-in, CSRF refusal and a clean SIGTERM.
+    needs: changes
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || (needs.changes.result == 'success' && needs.changes.outputs.docker == 'true')) }}
+    runs-on: graphide
+    timeout-minutes: 25
+    env:
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
+      DOCKER_BUILD_SUMMARY: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate the compose file
+        run: |
+          set -euo pipefail
+          cp deploy/compose/.env.example deploy/compose/.env
+          ZERO_IMAGE_TAG=latest docker compose -f deploy/compose/docker-compose.yml config -q
+          ZERO_DOMAIN=0.example.com docker compose -f deploy/compose/docker-compose.yml --profile proxy config -q
+          rm deploy/compose/.env
+      - name: Validate the high availability compose file
+        run: |
+          set -euo pipefail
+          cd deploy/compose
+          mkdir -p secrets && : > secrets/database-url && : > secrets/license && : > .env
+          ZERO_IMAGE_TAG=latest docker compose -f docker-compose.ha.yml config -q
+          rm -f .env secrets/database-url secrets/license && rmdir secrets
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        id: buildx
+      - name: Build the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: ./deploy/docker/Dockerfile
+          platforms: linux/amd64
+          builder: ${{ steps.buildx.outputs.name }}
+          load: true
+          tags: zero-server-smoke:ci
+          cache-from: |
+            type=gha,scope=0
+            type=gha,scope=docker-server
+          cache-to: type=gha,mode=max,scope=docker-server
+      - name: Tools the server story depends on
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint ssh zero-server-smoke:ci -V
+          docker run --rm --entrypoint scp zero-server-smoke:ci -h 2>&1 | head -1 || true
+          docker run --rm --entrypoint gh zero-server-smoke:ci --version
+          docker run --rm --entrypoint git zero-server-smoke:ci --version
+          # one-shot use still works: arguments replace the default command
+          docker run --rm zero-server-smoke:ci --help >/dev/null
+      - name: Model routes inside the image (Bedrock, Anthropic, OpenAI, Google)
+        # The image runs `node /app/dist/0.js`. Each route must load its provider module from that bundle and send a
+        # request to a stub started inside the container; placeholder credentials only, no network.
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/scripts/smoke-provider-routes.mjs:/smoke/smoke-provider-routes.mjs:ro" \
+            --entrypoint node zero-server-smoke:ci /smoke/smoke-provider-routes.mjs /app/dist/0.js
+      - name: Start like the compose service does
+        run: |
+          set -euo pipefail
+          TOKEN="$(openssl rand -base64 32)"
+          echo "::add-mask::$TOKEN"
+          echo "ZERO_TEST_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+          docker volume create zero-smoke-data >/dev/null
+          docker run -d --name zero-smoke -p 127.0.0.1:48123:48123 -v zero-smoke-data:/data \
+            -e ZERO_ACCESS_TOKEN="$TOKEN" -e ZERO_ALLOWED_HOSTS=localhost,127.0.0.1 \
+            -e ZERO_TRUSTED_PROXY=172.17.0.0/16 -e DO_NOT_TRACK=1 \
+            zero-server-smoke:ci --host 0.0.0.0 --server-mode
+      - name: Probe health, anonymous access, Host rules and sign-in
+        run: node scripts/smoke-server-mode.mjs --port 48123 --host-name localhost --token "$ZERO_TEST_TOKEN"
+      - name: Container health status and logs
+        if: always()
+        run: |
+          docker inspect zero-smoke >/dev/null 2>&1 || exit 0
+          docker inspect --format 'health={{.State.Health.Status}}' zero-smoke || true
+          if docker logs zero-smoke 2>&1 | grep -qF "$ZERO_TEST_TOKEN"; then echo "::error::access token found in container logs"; exit 1; fi
+      - name: SIGTERM drains and exits 0
+        run: |
+          set -euo pipefail
+          docker stop --time 30 zero-smoke >/dev/null
+          code="$(docker inspect --format '{{.State.ExitCode}}' zero-smoke)"
+          echo "exit code: $code"
+          test "$code" = "0"
+      - name: Dump logs on failure
+        if: failure()
+        run: docker logs zero-smoke 2>&1 | sed "s|$ZERO_TEST_TOKEN|[token]|g" | tail -80 || true
+
+  ha-postgres:
+    name: replicas on PostgreSQL
+    # The HA tests skip their PostgreSQL cases unless ZERO_TEST_POSTGRES_URL is set; this job sets it, so the
+    # shared-database stores, the two-replica tests and the two-process failover test run against a real
+    # PostgreSQL 16. The database is a container started in a step (the same `docker run` the server smoke uses),
+    # bound to loopback and removed at the end.
+    needs: [changes, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (startsWith(github.ref, 'refs/tags/') || (needs.changes.result == 'success' && needs.changes.outputs.ha == 'true')) }}
+    runs-on: graphide
+    timeout-minutes: 25
+    env:
+      ZERO_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:55432/postgres
+      ZERO_CHATGPT_ACCESS_TOKEN: ""
+      ZERO_CHATGPT_OAUTH_REFRESH_TOKEN: ""
+      ZERO_CHATGPT_ACCOUNT_ID: ""
+      ZERO_CODEX_AUTH_JSON_PATH: "/tmp/0-ci-no-auth.json"
+      OPENAI_API_KEY: ""
+      OPENROUTER_API_KEY: ""
+      ANTHROPIC_API_KEY: ""
+      QWEN_API_KEY: ""
+      DEEPSEEK_API_KEY: ""
+      AZURE_OPENAI_API_KEY: ""
+      KIMI_API_KEY: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Start PostgreSQL 16
+        run: |
+          set -euo pipefail
+          docker rm -f zero-ha-postgres >/dev/null 2>&1 || true
+          # Test files run in parallel and each opens pools of its own; the default of 100 connections is too few.
+          docker run -d --name zero-ha-postgres -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD=postgres \
+            postgres:16.16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea \
+            -c max_connections=500
+          for _ in $(seq 1 60); do
+            docker exec zero-ha-postgres pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1 && exit 0
+            sleep 1
+          done
+          docker logs zero-ha-postgres 2>&1 | tail -40
+          echo "::error::PostgreSQL did not become ready"
+          exit 1
+      - uses: ./.github/actions/setup-ci
+      - name: Fetch the shared build
+        id: shared-build
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-${{ github.run_id }}
+      - name: Rebuild when the shared build is gone
+        if: steps.shared-build.outcome != 'success'
+        run: pnpm build
+      - name: Enterprise shared-database tests
+        run: pnpm --filter @0/enterprise exec vitest run src/ha
+      - name: Replica tests in the CLI
+        if: ${{ !cancelled() }}
+        run: pnpm --filter @0/cli exec vitest run src/ha-
+      - name: Two-process failover test
+        if: ${{ !cancelled() }}
+        run: pnpm test:ha-failover
+      - name: Remove PostgreSQL
+        if: always()
+        run: docker rm -f zero-ha-postgres >/dev/null 2>&1 || true
+
+  docs:
+    name: docs site build
+    needs: changes
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || (needs.changes.result == 'success' && needs.changes.outputs.docs == 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build CLI registrations
+        run: pnpm --filter '@0/cli...' build
+      - run: pnpm --filter @0/docs build
+      - name: Check built documentation links
+        run: node scripts/check-docs-site.mjs --write-marker
+      - name: Keep the built site for the deploy job
+        if: ${{ github.ref == 'refs/heads/main' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-dist-${{ github.run_id }}-${{ github.run_attempt }}
+          path: docs/dist
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  audit:
+    name: npm advisory audit (non-blocking)
+    # Replaces the old Dependency Security workflow's npm job. Advisory drift is
+    # a registry/time effect, so it warns here and never blocks Main or a
+    # release; Dependabot (.github/dependabot.yml) opens the fixing PRs.
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.deps == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Audit JavaScript dependencies
+        run: pnpm audit --audit-level=high
+
+  installer:
+    name: installer script
+    # install.sh is exercised against stubbed curl/uname/gh; nothing else in CI runs these tests.
+    needs: changes
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || (needs.changes.result == 'success' && needs.changes.outputs.installer == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: node --test scripts/install-script.test.mjs
+
+  jenkins-recipes:
+    name: Jenkins recipes
+    # The Jenkins CI recipes on a real Jenkins LTS controller in Docker (#688, #453, #445): deploy/ci/Jenkinsfile and the
+    # exported shared library run unchanged, with an offline release mirror, a stand-in 0security and a fake Bitbucket
+    # Code Insights server (scripts/ci-jenkins-controller.e2e.mjs). Then the library's Groovy control-flow test with a
+    # pinned Groovy jar. No secrets. Gated by path (scripts/ci-changed.sh `cirecipes`), and always on tags.
+    needs: changes
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || (needs.changes.result == 'success' && needs.changes.outputs.cirecipes == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      # Maven Central answers runners with 429 often enough to fail the job; keep the pinned jar between runs.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/groovy
+          key: groovy-${{ hashFiles('scripts/ci-packaging-jenkins-groovy.sh') }}
+      - name: Shared library control flow (Groovy)
+        env:
+          ZERO_GROOVY_CACHE: ${{ runner.temp }}/groovy
+        run: sh scripts/ci-packaging-jenkins-groovy.sh
+      - name: Jenkins controller
+        env:
+          ZERO_TEST_REQUIRE_DOCKER: "1"
+        run: node scripts/ci-jenkins-controller.e2e.mjs
+
+  airgap-offline:
+    name: air-gap bundle offline
+    # Builds the air-gap bundle from this checkout and installs it in `docker run --network none`, then checks that the
+    # CLI makes no outbound connection and never offers to update itself (scripts/airgap-offline.e2e.mjs, #477).
+    # GitHub-hosted ubuntu-latest so it is the linux-x64 bundle. Gated by path (scripts/ci-changed.sh `airgap`), and
+    # always on tags. Advisory until it has passed a few real runs: remove continue-on-error once it is stable.
+    needs: changes
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || (needs.changes.result == 'success' && needs.changes.outputs.airgap == 'true')) }}
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Install and verify the bundle with no network
+        env:
+          ZERO_TEST_REQUIRE_DOCKER: "1"
+        run: pnpm test:airgap-offline
+
+  netns-live:
+    name: live egress netns
+    # The only lane that runs the real `ip`/`iptables`/`sysctl` egress-netns code (#819); everywhere else it is
+    # plan-level tests against a fake. GitHub-hosted runner only: it uses sudo to create namespaces, so it never
+    # runs on the self-hosted pool. Gated by path (scripts/ci-changed.sh `netns`), and always on tags.
+    needs: changes
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || (needs.changes.result == 'success' && needs.changes.outputs.netns == 'true')) }}
+    runs-on: ubuntu-latest
+    # Advisory until it has passed a few real runs: a failure here shows red on this job but does not fail `verify`.
+    # Remove this line once it is stable.
+    continue-on-error: true
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Bootstrap pnpm
+        env:
+          ZERO_CI_CACHE_MAINTENANCE: "0"
+        run: bash "$GITHUB_WORKSPACE/scripts/ci-runner-bootstrap.sh"
+      - name: Install bubblewrap, iproute2 and iptables
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap iproute2 iptables
+      - name: Allow bubblewrap user namespaces on this disposable runner
+        # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor, which makes bwrap unusable.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || echo "::warning::could not relax the AppArmor userns restriction; the bwrap wrap check may skip"
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Run the live netns tests and assert the host state is unchanged
+        env:
+          ZERO_NETNS_LIVE_DISPOSABLE: "1"
+        run: bash scripts/ci-netns-live.sh
+
+  redteam-sandbox-live:
+    name: red-team sandbox (hostile agent)
+    # A hostile agent under `redteam run` in real bubblewrap (#1316): it must fail to read the home folder and the
+    # project's .env, to forge the trace and to reach an undeclared host, and the run must record the blocked egress
+    # and the decoy credential it read. Rootless (the egress shim), so no namespace or iptables changes; sudo is only
+    # for installing bubblewrap and relaxing the AppArmor userns limit on this disposable runner. Gating (part of verify).
+    # Path-gated by scripts/ci-changed.sh `redsandbox`, and always on tags.
+    needs: changes
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || (needs.changes.result == 'success' && needs.changes.outputs.redsandbox == 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Bootstrap pnpm
+        env:
+          ZERO_CI_CACHE_MAINTENANCE: "0"
+        run: bash "$GITHUB_WORKSPACE/scripts/ci-runner-bootstrap.sh"
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap
+      - name: Allow bubblewrap user namespaces on this disposable runner
+        # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor, which makes bwrap unusable.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Build the engine for the CLI test
+        run: pnpm --filter @0/engine build
+      - name: Agent sandbox, trace seal and the hostile-agent run
+        # ZERO_REQUIRE_REDTEAM_SANDBOX makes a runner without a working bwrap fail instead of skipping.
+        env:
+          ZERO_REQUIRE_REDTEAM_SANDBOX: "1"
+          DO_NOT_TRACK: "1"
+        run: |
+          pnpm --filter @0/engine exec vitest run src/sandbox/agent-bwrap.live.test.ts src/sandbox/agent-guards.test.ts src/redteam/honeypot-broker.test.ts
+          pnpm --filter @0/cli exec vitest run src/commands/__tests__/redteam-hostile.live.test.ts
+
+  windows-sandbox-live:
+    name: live windows sandbox
+    # Runs the real Windows sandbox script (powershell.exe + Win32 Job Object) on a
+    # Windows runner. Path-gated like netns-live; always runs on tags. Actions pinned by SHA.
+    needs: changes
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || (needs.changes.result == 'success' && needs.changes.outputs.windows == 'true')) }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Root build's tsbuildinfo cleanup runs on Windows
+        shell: bash
+        # Same command as the first stage of the root build script (it used POSIX rm -f).
+        run: node -e "const s=require('./package.json').scripts.build.split(' && ')[0]; if(/\brm\b/.test(s)) process.exit(1)" && pnpm -r exec node -e "require('node:fs').rmSync('tsconfig.tsbuildinfo',{force:true})"
+      - name: Run the Windows sandbox unit tests
+        run: pnpm --filter @0/engine exec vitest run src/plugins/extensions/__tests__/windows-sandbox.test.ts
+        env:
+          ZERO_CHATGPT_ACCESS_TOKEN: ""
+          ZERO_CHATGPT_OAUTH_REFRESH_TOKEN: ""
+          ZERO_CHATGPT_ACCOUNT_ID: ""
+          ZERO_CODEX_AUTH_JSON_PATH: "/tmp/0-ci-no-auth.json"
+          OPENAI_API_KEY: ""
+          OPENROUTER_API_KEY: ""
+          ANTHROPIC_API_KEY: ""
+          QWEN_API_KEY: ""
+          DEEPSEEK_API_KEY: ""
+          AZURE_OPENAI_API_KEY: ""
+          KIMI_API_KEY: ""
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6
+        with:
+          python-version: "3.12"
+      - name: Run the script worker tests (Python and Node, interpreter lookup, path confinement, process kill)
+        # The tests skip a runtime that is missing, which would let this leg pass without testing anything; ZERO_REQUIRE_SCRIPT_RUNTIMES makes a missing one a failure.
+        run: pnpm --filter @0/engine exec vitest run src/redteam/script-worker
+        env:
+          ZERO_REQUIRE_SCRIPT_RUNTIMES: "1"
+      - name: Run the portable sandbox unit tests
+        run: pnpm --filter @0/engine exec vitest run src/plugins/extensions/__tests__/sandbox.test.ts
+        env:
+          ZERO_CHATGPT_ACCESS_TOKEN: ""
+          ZERO_CHATGPT_OAUTH_REFRESH_TOKEN: ""
+          ZERO_CHATGPT_ACCOUNT_ID: ""
+          ZERO_CODEX_AUTH_JSON_PATH: "/tmp/0-ci-no-auth.json"
+          OPENAI_API_KEY: ""
+          OPENROUTER_API_KEY: ""
+          ANTHROPIC_API_KEY: ""
+          QWEN_API_KEY: ""
+          DEEPSEEK_API_KEY: ""
+          AZURE_OPENAI_API_KEY: ""
+          KIMI_API_KEY: ""
+      - name: Build the engine for the CLI tests
+        run: pnpm --filter @0/engine build
+      - name: Run the GitHub webhook tests
+        run: pnpm --filter @0/cli exec vitest run src/web/github-webhook.test.ts
+        env:
+          ZERO_CHATGPT_ACCESS_TOKEN: ""
+          ZERO_CHATGPT_OAUTH_REFRESH_TOKEN: ""
+          ZERO_CHATGPT_ACCOUNT_ID: ""
+          ZERO_CODEX_AUTH_JSON_PATH: "/tmp/0-ci-no-auth.json"
+          OPENAI_API_KEY: ""
+          OPENROUTER_API_KEY: ""
+          ANTHROPIC_API_KEY: ""
+          QWEN_API_KEY: ""
+          DEEPSEEK_API_KEY: ""
+          AZURE_OPENAI_API_KEY: ""
+          KIMI_API_KEY: ""
+
+  verify:
+    name: verify
+    needs: [changes, build, static, engine, browser, smoke, agent-examples, python-sdk, unit, docker-server, ha-postgres, docs, installer, jenkins-recipes, airgap-offline, netns-live, redteam-sandbox-live, windows-sandbox-live]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to pass or be skipped by path
+        env:
+          # Every job is judged strictly.
+          RESULTS: ${{ needs.changes.result }} ${{ needs.build.result }} ${{ needs.static.result }} ${{ needs.engine.result }} ${{ needs.browser.result }} ${{ needs.smoke.result }} ${{ needs['agent-examples'].result }} ${{ needs['python-sdk'].result }} ${{ needs.unit.result }} ${{ needs.docker-server.result }} ${{ needs['ha-postgres'].result }} ${{ needs.docs.result }} ${{ needs.installer.result }} ${{ needs['jenkins-recipes'].result }} ${{ needs['redteam-sandbox-live'].result }}
+        run: |
+          echo "job results: $RESULTS"
+          for r in $RESULTS; do
+            case "$r" in success|skipped) ;; *) echo "::error::a verify job finished as '$r'"; exit 1 ;; esac
+          done
+
+  docs-deploy:
+    name: deploy docs
+    # Publishes the docs only from a fully green Main on main, never from a tag
+    # or a branch, and only when the docs inputs changed.
+    needs: [changes, docs, verify]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.verify.result == 'success' && needs.docs.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: docs-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: docs-dist-${{ github.run_id }}-${{ github.run_attempt }}
+          path: docs/dist
+      # Resolve the existing project by its public domain, then publish to
+      # its production branch. Do not silently create an unattached project.
+      - name: Resolve public docs Pages project
+        id: docs-project
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: e84b55c82d29ff76b789af0aea3d9121
+        run: node scripts/diagnose-docs-routing.mjs
+      - name: Deploy to Cloudflare Pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: e84b55c82d29ff76b789af0aea3d9121
+        run: |
+          npx --yes wrangler@4 pages deploy docs/dist --project-name="${{ steps.docs-project.outputs.project_name }}" --branch="${{ steps.docs-project.outputs.production_branch }}"
+      - name: Verify public documentation deployment
+        run: node scripts/check-docs-site.mjs --live

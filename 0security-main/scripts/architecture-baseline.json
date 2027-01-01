@@ -1,0 +1,8 @@
+{
+  "engineDirectoryCycles": [],
+  "fileSizes": {
+    "packages/engine/src/console/turn-engine/session.ts": 1343,
+    "packages/engine/src/telemetry/analytics-pipeline.ts": 1209,
+    "packages/web/src/pages/console-page.tsx": 1382
+  }
+}

@@ -1,0 +1,32 @@
+
+/** True while the tab is in the foreground. Treated as visible when `document` is unavailable (tests, SSR). */
+export function documentVisible(doc: Pick<Document, "visibilityState"> | undefined = typeof document === "undefined" ? undefined : document): boolean {
+  return doc ? doc.visibilityState !== "hidden" : true;
+}
+
+/**
+ * Interval for a react-query `refetchInterval`: `activeMs` while work is in flight, `idleMs` (or `false` = no polling)
+ * otherwise. Window focus and mount refetches keep idle data fresh, so idle polling is a slow safety net.
+ */
+export function pollInterval(active: boolean, activeMs: number, idleMs: number | false = false): number | false {
+  return active ? activeMs : idleMs;
+}
+
+/**
+ * setInterval that only ticks while the tab is visible and runs `callback` once when the tab becomes visible again after
+ * a missed poll. The next tick is a full interval after that catch-up.
+ */
+export function startVisibleInterval(callback: () => void, ms: number, doc: Document = document, win: Pick<Window, "setInterval" | "clearInterval"> = window, now: () => number = Date.now): () => void {
+  let last = now();
+  const run = () => { last = now(); callback(); };
+  const tick = () => { if (documentVisible(doc)) run(); };
+  let timer = win.setInterval(tick, ms);
+  const onVisible = () => {
+    if (!documentVisible(doc) || now() - last < ms) return;
+    win.clearInterval(timer);
+    timer = win.setInterval(tick, ms);
+    run();
+  };
+  doc.addEventListener("visibilitychange", onVisible);
+  return () => { win.clearInterval(timer); doc.removeEventListener("visibilitychange", onVisible); };
+}

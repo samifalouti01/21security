@@ -1,0 +1,27 @@
+# The embedded skill manifest inlines these YAML files byte-for-byte, and its
+# drift tests compare the two. Keep both LF on every checkout, including Windows
+# with core.autocrlf=true, so a Windows build does not rewrite the manifest.
+packages/engine/src/agent/skills/**/*.yaml text eol=lf
+packages/engine/src/agent/skills/skills.generated.ts text eol=lf
+
+# Embedded built-in inventory matchers: keep the generated file and its YAML source LF.
+packages/engine/src/inventory/matchers.yaml text eol=lf
+packages/engine/src/inventory/matchers.generated.ts text eol=lf
+
+# Golden files and help snapshots are compared byte for byte; keep them LF on Windows checkouts with core.autocrlf=true.
+packages/cli/src/**/__fixtures__/** text=auto eol=lf
+
+# Golden files compared byte-for-byte with generated output (LF), so a Windows checkout with
+# core.autocrlf=true does not turn them into CRLF and fail the comparison.
+packages/engine/src/findings-events/__golden__/** text eol=lf
+docs/src/content/docs/redteam-generators.md text eol=lf
+docs/src/content/docs/redteam-strategies.md text eol=lf
+
+# Evidence test vectors are hashed byte for byte: never rewrite line endings.
+spec/evidence-v1/** -text
+
+# Compared byte for byte with the generated schema (LF) by json-schema.test.ts.
+deploy/npm/redteam.schema.json text eol=lf
+
+# The web theme test compares the generated stylesheet byte for byte.
+packages/web/src/color-themes.css text eol=lf

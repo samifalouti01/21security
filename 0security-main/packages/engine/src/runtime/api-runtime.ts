@@ -1,0 +1,106 @@
+/**
+ * `ApiRuntime`: THE API-key/OAuth runtime every call site holds. It is a thin
+ * facade over `PiAiRuntime` (the pi-ai provider layer), which serves every route:
+ * API keys, Azure (key and Entra), ChatGPT Codex and plan, Bedrock, granted
+ * transports, the workbench provider proxy and cyber access programs.
+ *
+ * The facade keeps ONE stable object identity for a live console session while
+ * the implementation underneath can be replaced (a worker checkpoint that
+ * replaces the selection), so WeakMaps and instanceof-style checks keyed on the
+ * runtime keep working.
+ *
+ * No call site constructs a runtime directly; see runtime/native-api.ts and
+ * `scripts/check-architecture.mjs`.
+ */
+import type { SiwcConnection } from "./siwc-connection.js";
+import type {
+  CyberAccessProgram, NativeMessage, NativeRuntime, NativeRuntimeResult, NativeStreamCallbacks, NativeToolDef,
+  Runtime, RuntimeConfig, RuntimeContext, RuntimeResult, SubagentModelSelection,
+} from "./types.js";
+import type { CodexCatalogModel } from "./codex-models.js";
+import type { ApiRuntimeDiagnostics } from "./providers/provider-detect.js";
+import type { ApiProvider } from "./providers/provider-config.js";
+import type { PrivateWorkerRuntimeBinding } from "./providers/worker-binding.js";
+import { PiAiRuntime } from "./pi/runtime.js";
+
+export class ApiRuntime implements Runtime, NativeRuntime {
+  readonly type = "api" as const;
+  readonly #impl: PiAiRuntime;
+
+  constructor(config: RuntimeConfig | { impl: PiAiRuntime }) {
+    this.#impl = "impl" in config ? config.impl : new PiAiRuntime(config);
+    // Opt-in trace (no secrets).
+    if (process.env["ZERO_RUNTIME_TRACE"] === "1") process.stderr.write(`[runtime] implementation=pi-ai provider=${this.#impl.resolvedProvider() ?? "?"} model=${this.#impl.resolvedModel() ?? "?"}\n`);
+  }
+
+  static fromPrivateWorkerBinding(binding: PrivateWorkerRuntimeBinding): ApiRuntime {
+    // Bindings stored by the removed legacy runtime (no runtimeKind, or "legacy") carry the same fields and are served by pi-ai.
+    return new ApiRuntime({ impl: PiAiRuntime.fromPrivateWorkerBinding(binding) });
+  }
+
+  // ── NativeRuntime / Runtime ──
+  get outputTokenLimit(): number | undefined { return this.#impl.outputTokenLimit; }
+  executeNative(system: string, messages: NativeMessage[], tools: NativeToolDef[], callbacks?: NativeStreamCallbacks, signal?: AbortSignal): Promise<NativeRuntimeResult> {
+    return this.#impl.executeNative(system, messages, tools, callbacks, signal);
+  }
+  execute(prompt: string, context?: RuntimeContext): Promise<RuntimeResult> { return this.#impl.execute(prompt, context); }
+  isAvailable(): Promise<boolean> { return this.#impl.isAvailable(); }
+  // Kept for callers of the runtime facade. Pi releases request resources in executeNative.
+  finishInvocation(): Promise<void> { return Promise.resolve(); }
+  async forkForSubagent(timeoutMs: number, selection?: SubagentModelSelection): Promise<ApiRuntime> {
+    const child = await this.#impl.forkForSubagent(timeoutMs, selection);
+    return new ApiRuntime({ impl: child });
+  }
+  accessibleModels(): string[] { return this.#impl.accessibleModels(); }
+  resolvedModel(): string { return this.#impl.resolvedModel(); }
+  resolvedProvider(): string { return this.#impl.resolvedProvider(); }
+  resolvedPricingModel(): string { return this.#impl.resolvedPricingModel(); }
+  modelSelection(): { agentModels: Record<string, string>; singleModel: boolean; autoRoute: boolean } { return this.#impl.modelSelection(); }
+
+  /** In-place selection change; the facade object (and its identity) never changes. */
+  reconfigure(sel: {
+    cyberAccessProgram?: CyberAccessProgram | null;
+    siwcConnection?: SiwcConnection;
+    model?: string;
+    provider?: string;
+    agentModels?: Record<string, string>;
+    singleModel?: boolean;
+    autoRoute?: boolean;
+    env?: NodeJS.ProcessEnv;
+  }): void {
+    this.#impl.reconfigure(sel);
+  }
+
+  // ── console surface ──
+  connectionIdentity(): string | undefined { return this.#impl.connectionIdentity(); }
+  reasoningConfiguration(): { effort: string; options: string[] } | null { return this.#impl.reasoningConfiguration(); }
+  setReasoningEffort(effort: string): void { this.#impl.setReasoningEffort(effort); }
+  codexModelCatalog(signal?: AbortSignal): Promise<CodexCatalogModel[]> { return this.#impl.codexModelCatalog(signal); }
+  availableModelCatalog(signal?: AbortSignal): Promise<Array<{ id: string; contextTokens?: number; source?: "catalog" }>> { return this.#impl.availableModelCatalog(signal); }
+  publishedContextWindowTokens(): number | undefined { return this.#impl.publishedContextWindowTokens(); }
+  accessibleProviders(): ApiProvider[] { return this.#impl.accessibleProviders(); }
+  refreshConnection(env: NodeJS.ProcessEnv): void { this.#impl.refreshConnection(env); }
+  getConfigurationDiagnostics(): ApiRuntimeDiagnostics { return this.#impl.getConfigurationDiagnostics(); }
+  workbenchCredentialResolver(): (signal?: AbortSignal) => Promise<{ accessToken: string; accountId?: string }> { return this.#impl.workbenchCredentialResolver(); }
+  resolvedWireApi() { return this.#impl.resolvedWireApi(); }
+  hasBoundedProviderTransport() { return this.#impl.hasBoundedProviderTransport(); }
+  workbenchBrokerRoute(): { baseUrl: string; wireApi: import("./providers/provider-config.js").WireApi } { return this.#impl.workbenchBrokerRoute(); }
+  useGrantedProviderTransport(transport: NonNullable<RuntimeConfig["providerTransport"]>, selection: { model?: string; agentModels?: Record<string, string>; singleModel?: boolean; autoRoute?: boolean } = {}): void {
+    // The selection is validated against the grant before changing the live runtime.
+    this.#impl.useGrantedProviderTransport(transport, selection);
+  }
+  setCyberAccessProgram(value: CyberAccessProgram | null): void { this.#impl.setCyberAccessProgram(value); }
+  getCyberAccessProgram(): CyberAccessProgram | undefined { return this.#impl.getCyberAccessProgram(); }
+  cyberAccessProgramConfiguration(): { confirmed?: CyberAccessProgram; requested?: CyberAccessProgram; options: CyberAccessProgram[]; unavailableReason?: string } { return this.#impl.cyberAccessProgramConfiguration(); }
+  exportPrivateWorkerBinding(): PrivateWorkerRuntimeBinding { return this.#impl.exportPrivateWorkerBinding(); }
+  applyPrivateWorkerBinding(binding: PrivateWorkerRuntimeBinding, options?: { replaceSelection: true }): void {
+    this.#impl.applyPrivateWorkerBinding(binding, options);
+  }
+}
+
+/** Any runtime the console can manage: the facade, or a raw implementation handed in by an embedder/test. */
+export type ConsoleRuntime = ApiRuntime | PiAiRuntime;
+
+export function isApiRuntime(value: unknown): value is ConsoleRuntime {
+  return value instanceof ApiRuntime || value instanceof PiAiRuntime;
+}

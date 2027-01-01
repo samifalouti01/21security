@@ -1,0 +1,529 @@
+# Build + push the 0 engine image to ghcr.io/<owner>/0security as a multi-platform
+# manifest (linux/amd64 and linux/arm64); a final job fails if a tag lacks either.
+#
+# Trigger model (cost: an image build per main commit was the single largest
+# avoidable spend; main moves hundreds of commits a day):
+#
+#   - release  successful `0: Main` on a v<semver> TAG -> :<sha>, :X.Y.Z, :X.Y
+#              and :latest (only when X.Y.Z is the highest released version).
+#              `latest` therefore means "last release".
+#   - edge     nightly schedule, or manual dispatch -> :<sha> and :edge for the
+#              newest main commit whose Main run is green, only when that commit
+#              is not already the image behind :edge (dispatch `force` rebuilds).
+#
+# Every credentialed build still starts only after trusted CI succeeded for the
+# exact commit: release builds are chained from `0: Main` on the tag; edge builds
+# resolve the newest GREEN Main run on main. A tag push never runs source on the
+# publisher unless that same commit's Main passed and the tag matches package.json.
+on:
+  workflow_run:
+    workflows: ["0: Main"]
+    types: [completed]
+    branches: ["v*"]
+  schedule:
+    - cron: "11 1 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild :edge even if main has not changed since the last image"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+# GitHub keeps at most ONE running and ONE pending run per concurrency group, and a
+# newer pending run cancels the older pending one even with cancel-in-progress false.
+# So the group decides which publishes can be lost:
+#   - one group per release tag: a release publish is never cancelled by the nightly
+#     or by another release, and a re-run of the same tag queues behind it;
+#   - one group for edge (schedule and dispatch): a newer nightly may replace an older
+#     pending one, which is fine because :edge only needs the newest green main commit.
+# cancel-in-progress stays false so a running build is never killed. A publish that is
+# skipped by a failed CI conclusion lands in its own tag group and cannot occupy another.
+concurrency:
+  group: 0-docker-publish-${{ github.event_name == 'workflow_run' && format('release-{0}', github.event.workflow_run.head_branch) || 'edge' }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: plan (what to publish)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    outputs:
+      publish: ${{ steps.plan.outputs.publish }}
+      mode: ${{ steps.plan.outputs.mode }}
+      sha: ${{ steps.plan.outputs.sha }}
+      version: ${{ steps.plan.outputs.version }}
+      minor: ${{ steps.plan.outputs.minor }}
+      latest: ${{ steps.plan.outputs.latest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Decide release, edge or nothing
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          FORCE: ${{ inputs.force }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          out() { printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
+          skip() { echo "Nothing to publish: $1"; out publish false; exit 0; }
+          OWNER="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          IMAGE="ghcr.io/${OWNER}/0security"
+          if [ "$EVENT" = workflow_run ]; then
+            [ "$RUN_CONCLUSION" = success ] || skip "Main concluded $RUN_CONCLUSION"
+            [ "$RUN_EVENT" = push ] || skip "Main event was $RUN_EVENT"
+            [ "$RUN_REPO" = "$GITHUB_REPOSITORY" ] || skip "Main ran for a fork"
+            printf '%s' "$RUN_BRANCH" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || skip "$RUN_BRANCH is not a release tag"
+            VERSION="${RUN_BRANCH#v}"
+            TAG_SHA="$(git ls-remote origin "refs/tags/${RUN_BRANCH}^{}" "refs/tags/${RUN_BRANCH}" | tail -n1 | cut -f1)"
+            [ "$TAG_SHA" = "$RUN_SHA" ] || skip "tag $RUN_BRANCH does not point at the commit Main verified"
+            # :latest only moves for the highest released version.
+            HIGHEST="$(git ls-remote --tags origin 'refs/tags/v*' | grep -v '\^{}' | sed 's|.*refs/tags/v||' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)"
+            out publish true; out mode release; out sha "$RUN_SHA"
+            out version "$VERSION"; out minor "${VERSION%.*}"
+            if [ "$HIGHEST" = "$VERSION" ]; then out latest true; else out latest false; fi
+            exit 0
+          fi
+          # schedule / dispatch: edge from the newest green main commit.
+          [ "$REF" = refs/heads/main ] || skip "edge images are built from main only (ref is $REF)"
+          SHA="$(gh run list --workflow main.yml --branch main --event push --status success --limit 1 --json headSha --jq '.[0].headSha // empty')"
+          [ -n "$SHA" ] || skip "no green Main run on main"
+          CURRENT="$(docker buildx imagetools inspect "$IMAGE:edge" --format '{{json .Image}}' 2>/dev/null \
+            | jq -r '[.. | .Labels? | select(. != null) | .["org.opencontainers.image.revision"] // empty] | first // ""' 2>/dev/null || true)"
+          echo "newest green main: $SHA; image behind :edge: ${CURRENT:-none}"
+          if [ "$CURRENT" = "$SHA" ] && [ "$FORCE" != true ]; then skip ":edge already built from $SHA"; fi
+          out publish true; out mode edge; out sha "$SHA"; out version ""; out minor ""; out latest false
+
+  # One native build per platform (no QEMU: native-addon installs under emulation are slow; Foxguard
+  # is the pinned prebuilt release, fetched per architecture by the Dockerfile). Each leg
+  # pushes its image by digest only, no tag; the merge job below assembles the tagged
+  # multi-platform manifest from the two digests.
+  build:
+    name: build (${{ matrix.platform }})
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            pair: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            pair: arm64
+            runner: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      # Suppress build-record artifact upload — see the 0-side fix.
+      # docker/build-push-action v6 uploads a `.dockerbuild` record per
+      # build by default; those accumulated org-wide and exhausted the
+      # Actions artifact storage quota on 2026-07-28, which skipped this
+      # very workflow's publish job. We never consume these records.
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
+      DOCKER_BUILD_SUMMARY: "false"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve image name
+        id: image
+        run: |
+          set -euo pipefail
+          OWNER="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          # 0security is the only image name; ghcr.io/<owner>/0 is no longer updated.
+          echo "name=ghcr.io/${OWNER}/0security" >> "$GITHUB_OUTPUT"
+
+      # The plan job already proved CI passed for this exact commit. Re-check
+      # that the checkout is that commit, and for a release that package.json
+      # carries the tagged version.
+      - name: Verify source
+        id: source
+        env:
+          SHA: ${{ needs.plan.outputs.sha }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse HEAD)" != "$SHA" ]; then
+            echo "::error::Checked-out source does not match the CI-verified commit."
+            exit 1
+          fi
+          if [ "$MODE" = release ] && [ "$(node -p "require('./package.json').version")" != "$VERSION" ]; then
+            echo "::error::package.json version does not match tag v$VERSION."
+            exit 1
+          fi
+          printf 'short_sha=%s\n' "${SHA:0:7}" >> "$GITHUB_OUTPUT"
+
+      - name: Extract labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        with:
+          images: |
+            ${{ steps.image.outputs.name }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.plan.outputs.version || steps.source.outputs.short_sha }}
+            org.opencontainers.image.revision=${{ needs.plan.outputs.sha }}
+            org.opencontainers.image.title=0
+            org.opencontainers.image.description=Security agents for your repositories.
+            org.opencontainers.image.source=https://github.com/0sec-labs/0security
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Build and push by digest
+        id: build
+        # One-shot retry mirrors worker-publish for intermittent buildx
+        # graceful_stop/EOF failures.
+        continue-on-error: true
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: ./deploy/docker/Dockerfile
+          platforms: ${{ matrix.platform }}
+          builder: ${{ steps.buildx.outputs.name }}
+          outputs: type=image,name=${{ steps.image.outputs.name }},push-by-digest=true,name-canonical=true,push=true
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=0-${{ matrix.pair }}
+          cache-to: type=gha,mode=max,scope=0-${{ matrix.pair }}
+          # Public ingestion keys embedded in the bundle, passed as BuildKit
+          # secrets so they stay out of layers, history and logs. This workflow
+          # never runs on pull_request, so PR/fork builds embed nothing. The PostHog key is
+          # embedded only in release images: the nightly edge image is run by our own CI, and
+          # every container there is a fresh install that would count as a user.
+          secrets: |
+            zero_release_sentry_dsn=${{ secrets.ZERO_RELEASE_SENTRY_DSN }}
+            zero_release_posthog_key=${{ needs.plan.outputs.mode == 'release' && secrets.ZERO_RELEASE_POSTHOG_KEY || '' }}
+          no-cache: ${{ github.event_name == 'workflow_dispatch' }}
+
+      - name: Re-authenticate to GHCR before retry
+        if: steps.build.outcome == 'failure'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest — retry
+        id: build_retry
+        if: steps.build.outcome == 'failure'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: ./deploy/docker/Dockerfile
+          platforms: ${{ matrix.platform }}
+          builder: ${{ steps.buildx.outputs.name }}
+          outputs: type=image,name=${{ steps.image.outputs.name }},push-by-digest=true,name-canonical=true,push=true
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=0-${{ matrix.pair }}
+          cache-to: type=gha,mode=max,scope=0-${{ matrix.pair }}
+          # Public ingestion keys embedded in the bundle, passed as BuildKit
+          # secrets so they stay out of layers, history and logs. This workflow
+          # never runs on pull_request, so PR/fork builds embed nothing. The PostHog key is
+          # embedded only in release images: the nightly edge image is run by our own CI, and
+          # every container there is a fresh install that would count as a user.
+          secrets: |
+            zero_release_sentry_dsn=${{ secrets.ZERO_RELEASE_SENTRY_DSN }}
+            zero_release_posthog_key=${{ needs.plan.outputs.mode == 'release' && secrets.ZERO_RELEASE_POSTHOG_KEY || '' }}
+          no-cache: true
+
+      - name: Record digest
+        id: digest
+        env:
+          DIGEST: ${{ steps.build_retry.outputs.digest || steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [ -n "$DIGEST" ] || { echo "::error::No image digest was produced for ${{ matrix.platform }}."; exit 1; }
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+      # Buildx can refresh the registry session used for the push. Re-login
+      # before the daemon performs the independent digest pull below.
+      - name: Authenticate GHCR image smoke test
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Smoke-test published image
+        run: |
+          set -euo pipefail
+          # Smoke-test BY DIGEST, not by tag: it cannot drift from what was pushed.
+          # This leg runs on a native runner for its platform, so the tools run
+          # on the architecture users will pull.
+          IMAGE="${{ steps.image.outputs.name }}@${{ steps.digest.outputs.digest }}"
+          echo "Smoke-testing $IMAGE (${{ matrix.platform }})"
+          docker pull --platform "${{ matrix.platform }}" "$IMAGE"
+          docker run --rm --entrypoint bash "$IMAGE" -c '
+            set -e
+            echo "=== whoami ===" && whoami
+            echo "=== node ==="          && node --version
+            echo "=== ripgrep ==="       && rg --version | head -1
+            echo "=== nmap ==="          && nmap --version | head -1
+            echo "=== john ==="
+            john
+            # AD / cloud-identity tooling.
+            # `command -v` is the existence assertion (it exits non-zero when the
+            # binary is missing); the piped version banner is informational —
+            # piping would otherwise swallow a non-zero exit.
+            echo "=== ldapsearch ==="    && command -v ldapsearch && ldapsearch -VV 2>&1 | head -1
+            echo "=== klist ==="         && command -v klist && klist -V 2>&1 | head -1
+            echo "=== kinit ==="         && command -v kinit
+            for t in secretsdump.py GetUserSPNs.py GetNPUsers.py psexec.py wmiexec.py ntlmrelayx.py; do
+              echo "=== impacket $t ===" && command -v "$t" && "$t" -h 2>&1 | head -3
+            done
+            echo "=== certipy ==="        && command -v certipy && certipy --help 2>&1 | head -3
+            echo "=== bloodhound-ce ==="  && command -v bloodhound-ce-python && bloodhound-ce-python --help 2>&1 | head -3
+            echo "=== azurehound ==="     && command -v azurehound && azurehound --help 2>&1 | head -3
+            # FoxGuard — the default static scanner. `detectFoxguard()` in
+            # multi-modal.ts first finds it via `which`, then checks fallback
+            # paths; /usr/local/bin/foxguard must be on PATH.
+            echo "=== foxguard ==="       && command -v foxguard && foxguard --version 2>&1 | head -1
+            # The AD venv must NOT shadow the system interpreter: the agent
+            # helper scripts import the apt-managed requests/bs4 via plain
+            # `python3`, and a venv on PATH would silently hide them.
+            echo "=== system python deps ===" && python3 -c "import requests, bs4; print(\"py deps ok\")"
+            echo "ALL_TOOLS_OK"
+          '
+
+      - name: Smoke-test model routes in the published image
+        run: |
+          set -euo pipefail
+          # Every pi-ai route must load its provider module from /app/dist (Bedrock shipped without it in v0.48.x).
+          IMAGE="${{ steps.image.outputs.name }}@${{ steps.digest.outputs.digest }}"
+          docker run --rm -v "$PWD/scripts/smoke-provider-routes.mjs:/smoke/smoke-provider-routes.mjs:ro" \
+            --entrypoint node "$IMAGE" /smoke/smoke-provider-routes.mjs /app/dist/0.js
+
+      - name: Upload digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.pair }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Assemble the tagged multi-platform manifest from the per-platform digests, prove it lists
+  # both platforms, then sign it.
+  merge:
+    name: publish multi-platform manifest
+    needs: [plan, build]
+    if: needs.plan.outputs.publish == 'true'
+    permissions:
+      contents: read
+      packages: write
+      # Keyless signing uses the workflow's OIDC identity. No signing key exists.
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve image name
+        id: image
+        run: |
+          set -euo pipefail
+          OWNER="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          # 0security is the only image name; ghcr.io/<owner>/0 is no longer updated.
+          echo "name=ghcr.io/${OWNER}/0security" >> "$GITHUB_OUTPUT"
+
+      # The plan job already proved CI passed for this exact commit. Re-check
+      # that the checkout is that commit, and for a release that package.json
+      # carries the tagged version.
+      - name: Verify source
+        id: source
+        env:
+          SHA: ${{ needs.plan.outputs.sha }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse HEAD)" != "$SHA" ]; then
+            echo "::error::Checked-out source does not match the CI-verified commit."
+            exit 1
+          fi
+          if [ "$MODE" = release ] && [ "$(node -p "require('./package.json').version")" != "$VERSION" ]; then
+            echo "::error::package.json version does not match tag v$VERSION."
+            exit 1
+          fi
+          printf 'short_sha=%s\n' "${SHA:0:7}" >> "$GITHUB_OUTPUT"
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        with:
+          # workflow_run's default SHA can advance beyond the checked-out CI
+          # source. Pin both the immutable tag and revision to verified CI.
+          images: |
+            ${{ steps.image.outputs.name }}
+          # Tag plan:
+          #   - sha     (every build)                          abc1234
+          #   - edge    (nightly / dispatch, newest green main)
+          #   - release (v<semver> tag whose Main passed)      v0.31.0, 0.31.0, 0.31
+          #   - latest  (release only, highest version)        = last release
+          tags: |
+            type=raw,value=${{ steps.source.outputs.short_sha }}
+            type=raw,value=edge,enable=${{ needs.plan.outputs.mode == 'edge' }}
+            type=raw,value=v${{ needs.plan.outputs.version }},enable=${{ needs.plan.outputs.mode == 'release' }}
+            type=raw,value=${{ needs.plan.outputs.version }},enable=${{ needs.plan.outputs.mode == 'release' }}
+            type=raw,value=${{ needs.plan.outputs.minor }},enable=${{ needs.plan.outputs.mode == 'release' }}
+            type=raw,value=latest,enable=${{ needs.plan.outputs.mode == 'release' && needs.plan.outputs.latest == 'true' }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.plan.outputs.version || steps.source.outputs.short_sha }}
+            org.opencontainers.image.revision=${{ needs.plan.outputs.sha }}
+            org.opencontainers.image.title=0
+            org.opencontainers.image.description=Security agents for your repositories.
+            org.opencontainers.image.source=https://github.com/0sec-labs/0security
+            org.opencontainers.image.licenses=Apache-2.0
+          annotations: |
+            org.opencontainers.image.revision=${{ needs.plan.outputs.sha }}
+
+      - name: Refuse any tag outside ghcr.io/<owner>/0security
+        run: |
+          set -euo pipefail
+          # 0security is the only image name. A retired name must never be pushed
+          # again, whatever the tag plan or a stale ref produced.
+          while IFS= read -r tag; do
+            [ -z "$tag" ] && continue
+            case "$tag" in
+              ghcr.io/*/0security:*) ;;
+              *) echo "refusing to push $tag: only ghcr.io/<owner>/0security is published" >&2; exit 1 ;;
+            esac
+          done <<< "${{ steps.meta.outputs.tags }}"
+
+      # Nothing mutable moves until the manifest is verified. The manifest is first created
+      # under the :<sha> tag only; :edge, :latest and the version tags are promoted from the
+      # verified digest in the step after the check.
+      - name: Stage the multi-platform manifest under the sha tag
+        id: manifest
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          SHA_TAG: ${{ steps.source.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          count="$(find . -maxdepth 1 -type f | wc -l)"
+          [ "$count" = 2 ] || { echo "::error::Expected one digest per platform (amd64, arm64); found $count"; exit 1; }
+          refs=()
+          for f in *; do
+            printf '%s' "$f" | grep -Eq '^[0-9a-f]{64}$' || { echo "::error::Unexpected digest file name: $f"; exit 1; }
+            refs+=("$IMAGE@sha256:$f")
+          done
+          docker buildx imagetools create -t "$IMAGE:$SHA_TAG" "${refs[@]}"
+          digest="$(docker buildx imagetools inspect "$IMAGE:$SHA_TAG" --format '{{json .Manifest}}' | jq -r .digest)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      # The check that was missing when the image shipped amd64-only: the staged manifest must
+      # list exactly one linux/amd64 and one linux/arm64 image, so an Apple Silicon pull cannot
+      # fail with "no matching manifest". It runs BEFORE any moving tag is pushed.
+      - name: Verify the staged manifest lists linux/amd64 and linux/arm64
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: |
+          set -euo pipefail
+          platforms="$(docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{json .Manifest}}' \
+            | jq -r '[.manifests[]? | select(.platform.os != "unknown") | "\(.platform.os)/\(.platform.architecture)"] | sort | join(",")')"
+          echo "$IMAGE@$DIGEST -> $platforms"
+          [ "$platforms" = "linux/amd64,linux/arm64" ] || { echo "::error::manifest lists [$platforms], expected linux/amd64 and linux/arm64"; exit 1; }
+
+      - name: Promote moving and version tags from the verified digest
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+          SHA_TAG: ${{ steps.source.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          tag_args=()
+          while IFS= read -r tag; do
+            [ -z "$tag" ] && continue
+            [ "$tag" = "$IMAGE:$SHA_TAG" ] && continue
+            tag_args+=(-t "$tag")
+          done <<< "${{ steps.meta.outputs.tags }}"
+          if [ "${#tag_args[@]}" -gt 0 ]; then
+            docker buildx imagetools create "${tag_args[@]}" "$IMAGE@$DIGEST"
+          fi
+
+      # Sign the verified manifest digest and attach a CycloneDX SBOM as a signed
+      # attestation. Both are keyless (Sigstore, OIDC) and are stored next to
+      # the image in GHCR. Each per-architecture image is signed too. Limit: the SBOM is
+      # generated once, from the index, and syft scans the runner platform (linux/amd64), so
+      # the attested SBOM describes the amd64 image; there is no per-platform SBOM yet.
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Generate image SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ steps.image.outputs.name }}@${{ steps.manifest.outputs.digest }}
+          format: cyclonedx-json
+          output-file: image-sbom.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Sign images and attest SBOM (keyless)
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes "$IMAGE@$DIGEST"
+          cosign attest --yes --type cyclonedx --predicate image-sbom.cdx.json "$IMAGE@$DIGEST"
+          for f in "$RUNNER_TEMP"/digests/*; do
+            cosign sign --yes "$IMAGE@sha256:$(basename "$f")"
+          done

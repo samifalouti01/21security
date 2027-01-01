@@ -1,0 +1,66 @@
+node_modules/
+dist/
+# Release builds (scripts/npm-pack.mjs, scripts/fetch-foxguard.sh, scripts/e2e-license-gates.mjs)
+dist-bin/
+dist-release/
+dist-foxguard/
+dist-e2e-license/
+npm-out/
+*.tsbuildinfo
+**/.0/dev-engines/
+.DS_Store
+.cache/
+/0verse/.0verse-cache/
+/0verse/0verse-out/
+.claude/
+.omx/
+pnpm-publish-summary.json
+*.sync-conflict-*
+.worktrees/
+
+# Astro generated build artifacts (root + nested)
+.astro/
+**/.astro/
+
+
+# Private managed control-plane — not part of the public engine
+services/
+# Local build artifacts
+*.tgz
+.workbench/
+# Local secrets
+.env
+.env.*
+!.env.example
+
+# Local scanner configuration and generated baselines
+**/.foxguard/
+**/.foxguard.yml
+
+# Local scratch and engagement output; never commit
+/tmp/
+/ex.sh
+/test1_handshake*.py
+/.0/
+*.bak
+
+# Tool state that ends up in the repository when HOME or XDG_STATE_HOME points here (for example the GitHub CLI's device id)
+.local/
+
+# Scratch files from local experiments that can contain credentials; never commit
+/.redeem_log*.json
+/.tok*
+/.wordlist.json
+/billing_before.json
+/redeem_*.json
+
+# Self-edit preview state (worktrees, scratch homes)
+.0-self-edit/
+__pycache__/
+*.pyc
+
+# Rust build output
+/target/
+*-target/
+.fp-check-target/
+dist-api/

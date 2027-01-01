@@ -1,0 +1,52 @@
+# Dependency updates and security fixes. Third-party GitHub Actions are pinned
+# by commit SHA (with the tag in a comment); the github-actions ecosystem below
+# keeps those pins current. Replaces the retired Dependency Security workflow
+# (npm audit now runs as a non-blocking Main job; Python and Rust audits live in
+# 0verse.yml).
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor-and-patch:
+        update-types: [minor, patch]
+    ignore:
+      # The SAML guard in enterprise/src/saml/ and the signature check in @node-saml/node-saml and xml-crypto must parse
+      # with one and the same xmldom. Both libraries require ^0.8, so 0.9 would give the guard and the verifier two
+      # different parsers, the gap signature-wrapping attacks use. Patch updates stay on. Lift this when both libraries
+      # accept 0.9; scripts/check-enterprise-boundary.mjs fails if the lockfile ever holds two xmldom lines.
+      - dependency-name: "@xmldom/xmldom"
+        update-types: [version-update:semver-minor, version-update:semver-major]
+      # Grammar ABI must match the tree-sitter runtime (0.22.x); tree-sitter-c 0.24 needs the 0.25 runtime.
+      - dependency-name: tree-sitter-c
+        update-types: [version-update:semver-minor, version-update:semver-major]
+      # tree-sitter-c 0.23.x peers on tree-sitter ^0.22.1; 0.25 makes `npm ci` of the published runtime fail with ERESOLVE.
+      - dependency-name: tree-sitter
+        update-types: [version-update:semver-minor, version-update:semver-major]
+  - package-ecosystem: github-actions
+    directories: [/, /.github/actions/setup-ci]
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      actions:
+        patterns: ["*"]
+  # No maven entry on purpose: every pom.xml in this repository is an intentionally vulnerable test fixture
+  # (snakeyaml, log4j2, commons-text planted at known versions; see docs/design/benchmark-ai-security.md).
+  # There is no root pom.xml, so the ecosystem only failed each run with "/pom.xml not found".
+  # Alerts on those fixtures (packages/engine/src/sbom/fixtures/**) cannot be stopped from this file:
+  # `exclude-paths` exists but only scopes version updates for an ecosystem entry listed here, while
+  # alerts come from the dependency graph, which reads every manifest. Use a repository-level
+  # auto-triage rule on the manifest path (Settings > Code security) to dismiss them instead.
+  - package-ecosystem: docker
+    directory: /deploy/docker
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    ignore:
+      # A new Node major is a project decision (corepack is gone in 25+, CI and engines are on 24).
+      - dependency-name: node
+        update-types: [version-update:semver-major]

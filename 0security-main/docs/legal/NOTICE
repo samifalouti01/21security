@@ -1,0 +1,14 @@
+0
+Copyright 2026 0 Labs
+
+This repository is available under Apache-2.0, except the contents of the
+enterprise/ directory, which is licensed under the 0security Enterprise License
+in enterprise/LICENSE. Third-party components keep their own licenses.
+
+The foxguard binary distributed with releases, npm packages and the container
+image is an unmodified Foxguard static analysis engine release from
+https://github.com/0sec-labs/foxguard, pinned in deploy/foxguard.pin. It is
+available under Apache-2.0, copyright (c) 2026 Peak Twilight. Its bundled
+tree-sitter grammars keep their own licenses, and the Rust crates built into the
+binary are listed in THIRD-PARTY-LICENSES.md, both in that repository at the
+pinned release tag.

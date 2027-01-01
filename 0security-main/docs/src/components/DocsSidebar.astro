@@ -1,0 +1,86 @@
+---
+import { Icon } from '@astrojs/starlight/components';
+import MobileMenuFooter from 'virtual:starlight/components/MobileMenuFooter';
+import SidebarPersister from '@astrojs/starlight/components/SidebarPersister.astro';
+import DocsSidebarList from './DocsSidebarList.astro';
+
+const { sidebar } = Astro.locals.starlightRoute;
+const landingEntries = sidebar.flatMap((section) => {
+  if (section.type !== 'group') return [section];
+  if (section.label === 'Guides') return section.entries;
+  return [{ ...section, collapsed: true }];
+});
+---
+
+<SidebarPersister>
+  <div data-docs-landing-nav>
+    <button type="button" class="docs-nav-link docs-nav-back" hidden>
+      <Icon name="left-arrow" size="1rem" aria-hidden="true" />
+      All sections
+    </button>
+    <DocsSidebarList entries={landingEntries} landing />
+  </div>
+</SidebarPersister>
+<div class="md:sl-hidden"><MobileMenuFooter /></div>
+
+<script>
+  const landingNav = document.querySelector<HTMLElement>('[data-docs-landing-nav]');
+  const back = landingNav?.querySelector<HTMLButtonElement>('.docs-nav-back');
+  const entries = Array.from(landingNav?.querySelectorAll<HTMLLIElement>('.docs-nav-list--root > li') ?? []);
+  let activeSummary: HTMLElement | undefined;
+
+  for (const entry of entries) {
+    const group = entry.querySelector<HTMLDetailsElement>(':scope > details');
+    const summary = group?.querySelector<HTMLElement>(':scope > summary');
+    if (!group || !summary || !back) continue;
+    // The URL determines the section, even after a reload or a direct visit.
+    const currentSection = !!entry.querySelector('[aria-current="page"]');
+    group.open = currentSection;
+    const showSection = (interactive: boolean) => {
+      activeSummary = summary;
+      for (const sibling of entries) sibling.hidden = sibling !== entry;
+      summary.hidden = true;
+      group.open = true;
+      entry.classList.add('docs-nav-drilled');
+      back.hidden = false;
+      if (interactive) {
+        entry.classList.add('docs-nav-enter');
+        back.focus();
+      }
+    };
+    if (currentSection) showSection(false);
+    summary.addEventListener('click', (event) => {
+      event.preventDefault();
+      showSection(true);
+    });
+  }
+
+  back?.addEventListener('click', () => {
+    if (!activeSummary) return;
+    const group = activeSummary.parentElement;
+    if (group instanceof HTMLDetailsElement) group.open = false;
+    for (const entry of entries) {
+      entry.hidden = false;
+      entry.classList.remove('docs-nav-drilled', 'docs-nav-enter');
+    }
+    activeSummary.hidden = false;
+    back.hidden = true;
+    activeSummary.focus();
+    activeSummary = undefined;
+  });
+
+  // A restored disclosure preference must never hide the current page.
+  const current = document.querySelector('.docs-nav-list [aria-current="page"]');
+  if (current) {
+    for (let parent = current.parentElement; parent; parent = parent.parentElement) {
+      if (parent instanceof HTMLDetailsElement) parent.open = true;
+    }
+    const sidebar = document.getElementById('starlight__sidebar');
+    if (sidebar && matchMedia('(min-width: 50rem)').matches) {
+      const link = current.getBoundingClientRect();
+      const pane = sidebar.getBoundingClientRect();
+      sidebar.scrollTop += Math.max(0, link.bottom - pane.bottom + 12)
+        + Math.min(0, link.top - pane.top - 12);
+    }
+  }
+</script>

@@ -1,0 +1,18 @@
+---
+import DocsSnippetPanel from './DocsSnippetPanel.astro';
+
+const prompt = `Help me test my AI app with 0security. Ask me for a sample input and the expected response. Draft an evaluation.yaml with a check for that response.
+Use https://0.security/docs/eval-config/. Show me the config before running anything.`;
+const cli = String.raw`# Offline example from a built checkout
+cli="$PWD/packages/cli/dist/index.js"
+cd examples/support-routing
+node "$cli" test \
+  --prompt prompts/candidate.txt \
+  --model-outputs replies/candidate.json \
+  --require-complete --no-history`;
+---
+
+<DocsSnippetPanel snippets={[
+  { label: 'Agent prompt', text: prompt, expandable: true },
+  { label: 'CLI', text: cli },
+]} />
